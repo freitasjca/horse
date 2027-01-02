@@ -1746,7 +1746,7 @@ var
   LMethod, LPath, LQuery, LVersion: string;
   LHeaders: THeaderSegments;
   LBodyOffset, LNewLen: Integer;
-  LContentLength: Int64;
+  LContentLength, LMaxBodySize: Int64;
   LIsChunked: Boolean;
   LIsKeepAlive: Boolean;
   LConnectionHeader: string;
@@ -1777,7 +1777,10 @@ begin
       now legitimate. The old `(not Processing) and (LNewLen > 16384)` guard above
       counted accumulated BODY bytes and closed the connection mid-upload on any
       body > 16 KB (test 16). Bound the body by an explicit cap instead. }
-    if LContentLength > IOCP_MAX_BODY_SIZE then
+    LMaxBodySize := THorseProviderAbstract.MaxBodySize;
+    if LMaxBodySize <= 0 then
+      LMaxBodySize := IOCP_MAX_BODY_SIZE;
+    if LContentLength > LMaxBodySize then
     begin
       CloseConnection(AContext);
       Exit;
@@ -2212,14 +2215,32 @@ begin
   end;
 end;
 
+{ The stop events run here, before StopListen returns: THorseInstance leaves the
+  port registry right after it, and events fired later by the Listen thread no
+  longer found the instance. The Listen thread is signalled once they are over. }
 class procedure THorseProviderIOCP.InternalStopListen;
+var
+  LWasRunning: Boolean;
 begin
+  LWasRunning := False;
   TriggerBeforeStop;
-  ReleaseListenResources;
+  try
+    FLifecycleLock.Enter;
+    try
+      LWasRunning := FRunning;
+      CloseListenResources;
+    finally
+      FLifecycleLock.Leave;
+    end;
+    if LWasRunning then
+      DoOnStopListen;
+  finally
+    FStopSignal.SetEvent;
+  end;
 end;
 
-{ The release a stop, a failed start or a failed listen
-  callback runs, under the lock, signalling the Listen thread when it is over. }
+{ The release a failed listen callback runs, under the lock, signalling the
+  Listen thread when it is over. }
 class procedure THorseProviderIOCP.ReleaseListenResources;
 begin
   FLifecycleLock.Enter;
@@ -2280,7 +2301,6 @@ begin
     raise;
   end;
   FStopSignal.WaitFor(INFINITE);
-  DoOnStopListen;
 end;
 
 class procedure THorseProviderIOCP.PostReadConnection(AContext: TIocpConnectionContext);
