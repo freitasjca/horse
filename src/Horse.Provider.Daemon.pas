@@ -287,9 +287,8 @@ begin
         { FIX-MAXCONN-RESET-1. WebRequestHandler is process-global and the Indy bridge
           lives for the whole process, so a limit applied here outlives StopListen.
           0 used to mean "don't touch", which made an applied limit permanent:
-          MaxConnections := 0 could never lift it without a restart. Now 0 still
-          leaves the defaults alone in a process that never set a limit, and
-          restores the values saved below in one that did. }
+          MaxConnections := 0 could never lift it without a restart. Now 0
+          restores the values saved below if a limit was applied. }
         if FMaxConnections > 0 then
         begin
           if not FMaxConnectionsApplied then
@@ -307,8 +306,15 @@ begin
           GetDefaultHTTPWebBroker.MaxConnections := FSavedBridgeMaxConnections;
           FMaxConnectionsApplied := False;
         end;
+
+        { With no limit set, replace WebBroker's own default of 32, which answers
+          HTTP 500 to every request above it. A value the application assigned to
+          WebRequestHandler directly is kept, and so is 0, which means no limit. }
+        if (FMaxConnections <= 0) and
+          (WebRequestHandler.MaxConnections = WEBBROKER_DEFAULT_MAX_CONNECTIONS) then
+          WebRequestHandler.MaxConnections := DEFAULT_MAX_CONNECTIONS;
         if FListenQueue = 0 then
-          FListenQueue := IdListenQueueDefault;
+          FListenQueue := DEFAULT_LISTEN_QUEUE;
         if FHorseProviderIOHandleSSL <> nil then
           InitServerIOHandlerSSLOpenSSL(LIdHTTPWebBrokerBridge, GetDefaultHorseProviderIOHandleSSL);
         LIdHTTPWebBrokerBridge.ListenQueue := FListenQueue;

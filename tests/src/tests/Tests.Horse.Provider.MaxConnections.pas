@@ -30,6 +30,12 @@ type
     procedure TestZeroLiftsALimitAnEarlierListenApplied;
     [Test]
     procedure TestZeroAllowsConcurrentRequestsAbovePreviousLimit;
+    [Test]
+    procedure TestUnsetLimitsUseTheDocumentedDefaults;
+    [Test]
+    procedure TestUnsetLimitKeepsAWebRequestHandlerValueSetByTheApplication;
+    [Test]
+    procedure TestUnsetLimitServesMoreThanWebBrokersDefault;
   end;
 
 implementation
@@ -40,7 +46,7 @@ uses
 {$IF NOT DEFINED(HORSE_PROVIDER_HTTPSYS) AND NOT DEFINED(HORSE_PROVIDER_IOCP)}
   Web.WebReq,
 {$ENDIF}
-  Horse, Tests.CleanupHelper;
+  Horse, Horse.Provider.Config, Tests.CleanupHelper;
 
 const
 {$IFDEF HORSE_TEST_ISOLATED_LIFECYCLE}
@@ -96,6 +102,18 @@ begin
       LReady.Free;
     end;
   end;
+end;
+
+{ Puts the process back to how it starts: no limit from an earlier fixture still
+  applied, and WebBroker holding its own default. The Listen is needed because
+  only Listen clears a limit that an earlier Listen applied. }
+procedure ResetToUnconfiguredProcess;
+begin
+  ClearGlobalState;
+  THorse.MaxConnections := 0;
+  ListenThenStop;
+  THorse.ListenQueue := 0;
+  WebRequestHandler.MaxConnections := WEBBROKER_DEFAULT_MAX_CONNECTIONS;
 end;
 {$ENDIF}
 
@@ -210,6 +228,139 @@ begin
       'MaxConnections := 0 must restore the limit in force before it was set');
   finally
     ClearGlobalState;
+  end;
+end;
+{$ELSE}
+begin
+  Assert.Pass('HttpSys and IOCP do not use WebRequestHandler; Indy providers only');
+end;
+{$ENDIF}
+
+procedure TTestHorseProviderMaxConnections.TestUnsetLimitsUseTheDocumentedDefaults;
+{$IF NOT DEFINED(HORSE_PROVIDER_HTTPSYS) AND NOT DEFINED(HORSE_PROVIDER_IOCP)}
+begin
+  ResetToUnconfiguredProcess;
+  try
+    ListenThenStop;
+    Assert.AreEqual(DEFAULT_MAX_CONNECTIONS, WebRequestHandler.MaxConnections,
+      'an unset MaxConnections must replace the WebBroker default');
+    Assert.AreEqual(DEFAULT_LISTEN_QUEUE, THorse.ListenQueue,
+      'an unset ListenQueue must use the Horse default');
+    Assert.AreEqual(0, THorse.MaxConnections,
+      'THorse.MaxConnections itself must still read as unset');
+  finally
+    ClearGlobalState;
+  end;
+end;
+{$ELSE}
+begin
+  Assert.Pass('HttpSys and IOCP do not use WebRequestHandler; Indy providers only');
+end;
+{$ENDIF}
+
+procedure TTestHorseProviderMaxConnections.TestUnsetLimitKeepsAWebRequestHandlerValueSetByTheApplication;
+{$IF NOT DEFINED(HORSE_PROVIDER_HTTPSYS) AND NOT DEFINED(HORSE_PROVIDER_IOCP)}
+begin
+  ResetToUnconfiguredProcess;
+  try
+    WebRequestHandler.MaxConnections := 77;
+    ListenThenStop;
+    Assert.AreEqual(77, WebRequestHandler.MaxConnections,
+      'a limit the application chose must not be replaced');
+
+    { 0 means no limit to WebBroker, so it must not become 1024 either. }
+    WebRequestHandler.MaxConnections := 0;
+    ListenThenStop;
+    Assert.AreEqual(0, WebRequestHandler.MaxConnections,
+      'no limit must stay no limit');
+  finally
+    WebRequestHandler.MaxConnections := DEFAULT_MAX_CONNECTIONS;
+    ClearGlobalState;
+  end;
+end;
+{$ELSE}
+begin
+  Assert.Pass('HttpSys and IOCP do not use WebRequestHandler; Indy providers only');
+end;
+{$ENDIF}
+
+procedure TTestHorseProviderMaxConnections.TestUnsetLimitServesMoreThanWebBrokersDefault;
+{$IF NOT DEFINED(HORSE_PROVIDER_HTTPSYS) AND NOT DEFINED(HORSE_PROVIDER_IOCP)}
+const
+  CLIENT_COUNT = WEBBROKER_DEFAULT_MAX_CONNECTIONS + 8;
+var
+  LArrived: Integer;
+  LFailures: Integer;
+  LRelease: TEvent;
+begin
+  ResetToUnconfiguredProcess;
+  LArrived := 0;
+  LFailures := 0;
+  LRelease := TEvent.Create(nil, True, False, '');
+  try
+    { Every handler waits until all the requests are inside one, so the requests
+      are certain to overlap. If some are refused, the wait times out instead. }
+    THorse.Get('/default-limit',
+      procedure(Req: THorseRequest; Res: THorseResponse)
+      begin
+        if TInterlocked.Increment(LArrived) = CLIENT_COUNT then
+          LRelease.SetEvent;
+        LRelease.WaitFor(5000);
+        Res.Send('ok');
+      end);
+    ListenThenStop(
+      procedure
+      var
+        I: Integer;
+        LClients: array[0..CLIENT_COUNT - 1] of TThread;
+      begin
+        for I := Low(LClients) to High(LClients) do
+          LClients[I] := nil;
+        try
+          for I := Low(LClients) to High(LClients) do
+          begin
+            LClients[I] := TThread.CreateAnonymousThread(
+              procedure
+              var
+                LClient: THTTPClient;
+                LResponse: IHTTPResponse;
+              begin
+                LClient := THTTPClient.Create;
+                try
+{$IF CompilerVersion >= 31.0}
+                  LClient.ConnectionTimeout := 5000;
+                  LClient.ResponseTimeout := 15000;
+{$IFEND}
+                  try
+                    LResponse := LClient.Get(Format('http://127.0.0.1:%d/default-limit', [TEST_PORT]));
+                    if (LResponse.StatusCode <> 200) or
+                      (LResponse.ContentAsString <> 'ok') then
+                      TInterlocked.Increment(LFailures);
+                  except
+                    TInterlocked.Increment(LFailures);
+                  end;
+                finally
+                  LClient.Free;
+                end;
+              end);
+            LClients[I].FreeOnTerminate := False;
+            LClients[I].Start;
+          end;
+        finally
+          { Join before the captured event and counters go away. }
+          for I := Low(LClients) to High(LClients) do
+            if LClients[I] <> nil then
+            begin
+              LClients[I].WaitFor;
+              LClients[I].Free;
+            end;
+        end;
+        Assert.AreEqual(0, LFailures, 'every concurrent request must succeed');
+        Assert.AreEqual(CLIENT_COUNT, LArrived, 'every request must reach its handler');
+      end);
+  finally
+    ClearGlobalState;
+    LRelease.Free;
   end;
 end;
 {$ELSE}

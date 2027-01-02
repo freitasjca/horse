@@ -42,6 +42,9 @@ const
   //   (Web.WebReq.pas) — under keep-alive + concurrency >= ~40 that returns ~60% HTTP 500.
   //   Raising the module-pool ceiling to a sane default makes the out-of-the-box build safe.
   DEFAULT_MAX_CONNECTIONS  = 1024;
+  // The value TWebRequestHandler.Create assigns. A handler still holding it was not
+  //   configured by the application, so the providers may raise it to the default above.
+  WEBBROKER_DEFAULT_MAX_CONNECTIONS = 32;
   // [FIX-LISTENQUEUE] Indy's IdListenQueueDefault is 15 — too low for concurrent
   //   connection bursts (dropped/refused connections). 511 mirrors nginx's backlog
   //   (the OS clamps it to net.core.somaxconn / SOMAXCONN if lower).
